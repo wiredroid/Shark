@@ -32,7 +32,9 @@ case "${0##*/}" in
  pidof) cat "$FIXTURE/pid";;
  getprop) case "$1" in init.svc.zygote) echo running;; *) echo 1;; esac;;
  am)
-   if [ "$LOCK_AFTER_ONE" = 1 ] && [ -f "$FIXTURE/requests" ]; then echo RUNNING_LOCKED;
+   if [ "$TRANSIENT_SECOND_LOCK" = 1 ] && [ -f "$FIXTURE/second-delay" ] && [ ! -f "$FIXTURE/lock-observed" ]; then
+     touch "$FIXTURE/lock-observed"; echo RUNNING_LOCKED;
+   elif [ "$LOCK_AFTER_ONE" = 1 ] && [ -f "$FIXTURE/requests" ]; then echo RUNNING_LOCKED;
    else echo "${USER_STATE:-RUNNING_UNLOCKED}"; fi;;
  ksud|setprop)
    echo "${0##*/} $*" >> "$FIXTURE/requests"
@@ -41,7 +43,8 @@ case "${0##*/}" in
    [ "$FAIL_AT" = "$(wc -l < "$FIXTURE/requests" | tr -d ' ')" ] && exit 1
    [ "$NO_CHANGE" = 1 ] || echo $(($(cat "$FIXTURE/pid") + 1)) > "$FIXTURE/pid"
    ;;
- sleep|sync|nohup|setsid) exit 0;;
+ sleep) [ "$1" != 12 ] || touch "$FIXTURE/second-delay";;
+ sync|nohup|setsid) exit 0;;
 esac
 '''
         for name in ['id','pidof','getprop','am','ksud','setprop','sleep','sync','nohup','setsid']:
@@ -71,6 +74,13 @@ esac
         self.assertEqual(self.count(),2)
         self.assertEqual((self.root/'requests').read_text().splitlines(), ['setprop ctl.restart zygote', 'ksud soft-reboot'])
         self.assertEqual(self.phase(),'complete')
+
+    def test_temporary_lock_between_restarts_waits_for_readiness(self):
+        result = self.run_guard('run', TRANSIENT_SECOND_LOCK='1')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Waiting for Android', result.stdout)
+        self.assertEqual((self.root/'requests').read_text().splitlines(), ['setprop ctl.restart zygote', 'ksud soft-reboot'])
+        self.assertEqual(self.phase(), 'complete')
     def test_missing_daemon_does_not_fall_back_to_plain_zygote_restart(self):
         (self.bin/'ksud').unlink()
         self.assertNotEqual(self.run_guard('run').returncode,0)
@@ -169,6 +179,38 @@ esac
         (self.root/'boot').write_text('boot-b')
         self.assertNotEqual(self.run_guard('launch','1','0').returncode,0)
         self.assertEqual(self.count(),0)
+
+    def test_old_pre_request_readiness_hold_is_archived(self):
+        (self.root/'boot').write_text('boot-b')
+        (self.attempt/'phase').write_text('paused')
+        (self.attempt/'reason').write_text('Android is not ready or owner is locked.\n')
+        self.assertEqual(self.run_guard('launch','1','0').returncode, 0)
+        self.assertEqual(self.phase(), 'queued')
+        self.assertEqual(len(list(self.state.glob('history-*'))), 1)
+
+    def test_current_readiness_hold_blocks_duplicate_launch(self):
+        (self.attempt/'phase').write_text('paused')
+        (self.attempt/'reason').write_text('Android did not become ready before the restart request.\n')
+        self.assertEqual(self.run_guard('launch','1','0').returncode, 79)
+
+    def test_old_hold_with_module_start_requested_still_blocks(self):
+        (self.root/'boot').write_text('boot-b')
+        (self.attempt/'phase').write_text('paused')
+        (self.attempt/'reason').write_text('Android is not ready or owner is locked.\n')
+        (self.attempt/'module-start-requested').mkdir()
+        self.assertEqual(self.run_guard('launch','1','0').returncode, 79)
+
+    def test_old_failed_restart_still_blocks(self):
+        (self.root/'boot').write_text('boot-b')
+        (self.attempt/'phase').write_text('paused')
+        (self.attempt/'reason').write_text('Framework restart request failed.\n')
+        self.assertEqual(self.run_guard('launch','1','0').returncode, 79)
+
+    def test_readiness_hold_without_boot_record_still_blocks(self):
+        (self.attempt/'boot').unlink()
+        (self.attempt/'phase').write_text('paused')
+        (self.attempt/'reason').write_text('Android is not ready or owner is locked.\n')
+        self.assertEqual(self.run_guard('launch','1','0').returncode, 79)
     def test_legacy_rescue_hook_blocks_launch(self):
         shutil.rmtree(self.attempt)
         (self.root/'legacy.sh').write_text('legacy')

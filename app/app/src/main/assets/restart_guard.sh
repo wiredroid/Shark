@@ -34,6 +34,19 @@ pause() {
     exit 73
 }
 same_boot() { [ "$(cat "$BOOT_FILE")" = "$(cat "$state/boot")" ]; }
+archiveable_attempt() {
+    case "$(cat "$state/boot" 2>/dev/null)" in ''|*[!a-zA-Z0-9-]*) return 1;; esac
+    case "$(phase)" in
+        complete) return 0 ;;
+        paused)
+            [ ! -e "$state/cancel" ] && [ ! -e "$state/module-start-requested" ] || return 1
+            case "$(cat "$state/reason" 2>/dev/null)" in
+                'Android is not ready or owner is locked.'|'Android did not become ready before the restart request.') return 0 ;;
+            esac
+            ;;
+    esac
+    return 1
+}
 zygote() { pidof zygote64 zygote; }
 ready() {
     [ "$(getprop init.svc.zygote)" = running ] &&
@@ -42,6 +55,7 @@ ready() {
 }
 wait_ready() {
     old="$1"
+    wait_reason="$2"
     count=0
     good=0
     last=
@@ -59,15 +73,20 @@ wait_ready() {
         sleep 1
         count=$((count + 1))
     done
-    pause 'Android did not become stable and unlocked in time. No restart retry.'
+    pause "$wait_reason"
 }
 restart_once() {
     [ ! -f "$state/cancel" ] || pause 'Cancelled by user. No further restart.'
     same_boot || pause 'Physical boot changed.'
+    method="$2"
+    if ! ready; then
+        echo 'Waiting for Android and the owner to be ready before requesting a restart.'
+        wait_ready '' 'Android did not become ready before the restart request.'
+    fi
+    [ ! -f "$state/cancel" ] || pause 'Cancelled by user. No further restart.'
+    same_boot || pause 'Physical boot changed.'
     old=$(zygote)
     [ -n "$old" ] || pause 'Zygote not running.'
-    ready || pause 'Android is not ready or owner is locked.'
-    method="$2"
     put_phase "$1" || exit 74
     echo "$(date +%s) boot=$boot phase=$1 method=$2 old_zygote=$old"
     case "$2" in
@@ -83,7 +102,7 @@ restart_once() {
             ;;
         *) pause 'Unknown restart method.';;
     esac
-    wait_ready "$old"
+    wait_ready "$old" 'Android did not become stable and unlocked in time. No restart retry.'
     echo "$(date +%s) phase=$1 verified_zygote=$(zygote)"
 }
 case "$1" in
@@ -121,7 +140,7 @@ case "$1" in
         mkdir "$control" 2>/dev/null || { echo 'Another request is in progress.'; exit 75; }
         trap 'rmdir "$control"' EXIT
         if [ -d "$state" ]; then
-            if ! same_boot && [ "$(phase)" = complete ]; then
+            if ! same_boot && archiveable_attempt; then
                 mv "$state" "$BASE/history-$(date +%s)-$$" || exit 77
             else
                 echo "Existing restart attempt: $(phase). No additional restart scheduled."
@@ -169,7 +188,9 @@ case "$1" in
             1)
                 # The authorized handoff witnessed the first restart while the
                 # Activity was dying. Do not turn two requested restarts into three.
-                ready || pause 'Observed first restart is no longer healthy.'
+                if ! ready; then
+                    wait_ready '' 'Android did not become ready before the restart request.'
+                fi
                 echo 'First framework restart was observed before handoff.'
                 ;;
             ''|0)
