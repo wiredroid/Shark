@@ -1,0 +1,86 @@
+name: Restart safety validation
+
+on:
+  push:
+    branches: [fix/restart-module-safety]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test restart boundaries without a device
+        run: |
+          python3 tests/test_restart_guard.py
+          python3 tests/test_restart_handoff.py
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK packages (same bootstrap as release workflow)
+        run: |
+          sdkmanager_path="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}" -name sdkmanager -type f | head -1)"
+          test -x "$sdkmanager_path"
+          yes | "$sdkmanager_path" --licenses >/dev/null || true
+          "$sdkmanager_path" 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Test and rebuild libk61821.so via NDK and Rust
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          ndk_dir="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$ndk_dir" ] || [ ! -x "$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang" ]; then
+            sdkmanager_path="$(find "$sdk_root" -name sdkmanager -type f | head -1)"
+            test -x "$sdkmanager_path"
+            yes | "$sdkmanager_path" --licenses >/dev/null || true
+            "$sdkmanager_path" 'ndk;28.2.13676358'
+            ndk_dir="$sdk_root/ndk/28.2.13676358"
+          fi
+          clang="$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang"
+          test -x "$clang"
+          echo "Using NDK: $ndk_dir"
+          rustup target add aarch64-linux-android
+          (
+            cd exploit/rust-k61821
+            cargo test --locked
+            CARGO_TARGET_DIR=target/k61821 \
+              ANDROID_NDK_HOME="$ndk_dir" \
+              CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang" \
+              cargo build --release --locked --target aarch64-linux-android
+          )
+          out="app/app/src/main/jniLibs/arm64-v8a/libk61821.so"
+          cp exploit/rust-k61821/target/k61821/aarch64-linux-android/release/k61821 "$out"
+          chmod 755 "$out"
+          file_out="$(file "$out")"
+          echo "$file_out"
+          case "$file_out" in *'ARM aarch64'*) ;; *) exit 1;; esac
+          ph_out="$(readelf -l "$out")"
+          echo "$ph_out"
+          case "$ph_out" in *'0x4000'*) ;; *) exit 1;; esac
+          python3 - "$out" <<'PY'
+          import sys
+          data = open(sys.argv[1], 'rb').read()
+          for needle in [
+              b'MANAGER_PKG=',
+              b'KMI_SOURCE=',
+              b'manager-spoofed-apk',
+              b'boot-info',
+          ]:
+              if needle not in data:
+                  raise SystemExit(f'Missing bytes in {sys.argv[1]}: {needle!r}')
+          print('Verified required markers in', sys.argv[1], f'({len(data)} bytes)')
+          PY
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build release for persistent local signing
+        working-directory: app
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shark-2.2.11-unsigned-for-local-signing
+          path: app/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
