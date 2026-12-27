@@ -247,6 +247,9 @@ class MainActivity : ComponentActivity() {
     private var ksuActive by mutableStateOf(false)
     private var exploit by mutableStateOf(ExploitKind.UNSUPPORTED)
     private var manager by mutableStateOf(ManagerKind.KERNELSU)
+    private var explicitNextPkg by mutableStateOf("")
+    private var autoResolvedNextPkg by mutableStateOf<String?>(null)
+    private var nextCandidatePkgs by mutableStateOf<List<String>>(emptyList())
     private var kernelVersion by mutableStateOf("Unknown")
     private var deviceModel by mutableStateOf("Unknown")
     private var selinuxText by mutableStateOf("Unknown")
@@ -423,6 +426,10 @@ class MainActivity : ComponentActivity() {
         vfsSupport = getSharedPreferences("pyb110", MODE_PRIVATE).getBoolean("vfs_support", false)
         val savedManager = getSharedPreferences("pyb110", MODE_PRIVATE).getString("manager", null)
         manager = runCatching { ManagerKind.valueOf(savedManager ?: "") }.getOrDefault(ManagerKind.KERNELSU)
+        explicitNextPkg = getSharedPreferences("pyb110", MODE_PRIVATE)
+            .getString("next_manager_pkg", "")
+            ?.trim()
+            .orEmpty()
         kernelVersion = runCatching { android.system.Os.uname().release }.getOrDefault("Unknown")
         exploit = PROFILE_BY_RELEASE[kernelVersion] ?: ExploitKind.UNSUPPORTED
         if (manager == ManagerKind.DYNAMIC && !supportsUniversal()) {
@@ -433,6 +440,7 @@ class MainActivity : ComponentActivity() {
         deviceModel = resolveDeviceName()
         refreshStaticStateAsync()
         refreshKsuAsync()
+        refreshNextManagerCandidatesAsync()
         setContent {
             CouiTheme(darkTheme = isSystemInDarkTheme()) {
                 AppRoot()
@@ -1341,6 +1349,19 @@ class MainActivity : ComponentActivity() {
                 selected = manager,
                 label = { it.fullLabel }
             ) { selectManager(it) }
+            if (manager == ManagerKind.NEXT) {
+                Divider(startIndent = itemDividerIndent())
+                DropdownItem(
+                    icon = Icons.Filled.Extension,
+                    title = "KernelSU Next Package",
+                    values = (listOf("") + nextCandidatePkgs + listOfNotNull(explicitNextPkg.takeIf { it.isNotBlank() })).distinct(),
+                    selected = explicitNextPkg,
+                    label = { pkg ->
+                        if (pkg.isBlank()) "Auto (${autoResolvedNextPkg ?: "not found"})"
+                        else pkg
+                    }
+                ) { selectNextManagerPackage(it) }
+            }
             Divider(startIndent = itemDividerIndent())
             SettingItem(
                 icon = Icons.Filled.Tune,
@@ -2347,6 +2368,49 @@ class MainActivity : ComponentActivity() {
             if (dynamicSwitching) "ROOT manager selected: Dynamic Switching (universal LKM, initial KernelSU)"
             else "ROOT manager selected: ${kind.fullLabel}"
         )
+        if (kind == ManagerKind.NEXT) {
+            refreshNextManagerCandidatesAsync()
+        }
+    }
+
+    private fun selectNextManagerPackage(pkg: String) {
+        val cleaned = pkg.trim()
+        explicitNextPkg = cleaned
+        getSharedPreferences("pyb110", MODE_PRIVATE).edit()
+            .putString("next_manager_pkg", cleaned)
+            .apply()
+        addLog(
+            if (cleaned.isEmpty()) "KernelSU Next package: Auto"
+            else "KernelSU Next package override: $cleaned"
+        )
+        refreshNextManagerCandidatesAsync()
+    }
+
+    private fun refreshNextManagerCandidatesAsync() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val installed = ManagerResolver.discoverInstalled(packageManager)
+            val autoPkg = ManagerResolver.resolvePackage(
+                defaultPkg = ManagerKind.NEXT.pkg,
+                managerKey = ManagerKind.NEXT.manager,
+                explicitOverride = null,
+                candidates = installed,
+            )
+            val options = ManagerResolver.nextSelectorCandidates(installed)
+            withContext(Dispatchers.Main) {
+                autoResolvedNextPkg = autoPkg
+                nextCandidatePkgs = options
+            }
+        }
+    }
+
+    private fun resolveActiveManagerPkg(kind: ManagerKind): String? {
+        val installed = ManagerResolver.discoverInstalled(packageManager)
+        return ManagerResolver.resolvePackage(
+            defaultPkg = kind.pkg,
+            managerKey = kind.manager,
+            explicitOverride = if (kind == ManagerKind.NEXT) explicitNextPkg else null,
+            candidates = installed,
+        )
     }
 
     /**
@@ -2380,7 +2444,7 @@ class MainActivity : ComponentActivity() {
         if (hotSwitchBusy || kind == ManagerKind.DYNAMIC) return
         hotSwitchBusy = true
         lifecycleScope.launch(Dispatchers.IO) {
-            val pkg = kind.pkg
+            val pkg = resolveActiveManagerPkg(kind) ?: kind.pkg
             val appInfo = runCatching {
                 packageManager.getPackageInfo(pkg, 0).applicationInfo
             }.getOrNull()
@@ -2483,10 +2547,13 @@ class MainActivity : ComponentActivity() {
         "HOME=/"
     )
 
-    private fun launchManager() {
-        val intent = packageManager.getLaunchIntentForPackage(manager.pkg)
+    private fun launchManager(overridePkg: String? = null) {
+        val pkg = overridePkg?.takeIf { it.isNotBlank() }
+            ?: resolveActiveManagerPkg(manager)
+            ?: manager.pkg
+        val intent = packageManager.getLaunchIntentForPackage(pkg)
         if (intent == null) {
-            addLog("Manager launch entry not found: ${manager.pkg}")
+            addLog("Manager launch entry not found: $pkg")
             return
         }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
@@ -2627,16 +2694,55 @@ class MainActivity : ComponentActivity() {
                     exit = 0
                     return@launch
                 }
-                val ksudPreflight = PrivService.newProcess(
-                    arrayOf("sh", "-c",
-                        "[ -n \"$(pm path '${manager.pkg}' 2>/dev/null)\" ] || [ -x /data/adb/ksu/bin/ksud ] || [ -x /data/adb/ksud ]"),
-                    shizukuEnv(), "/"
-                ).waitFor()
-                if (ksudPreflight != 0) {
-                    addLog("Manager not installed: ${manager.pkg}. Install the manager APK first; ksud is executed from its APK, no bundled copy.")
-                    return@launch
-                }
+                val initialManager = if (manager == ManagerKind.DYNAMIC) ManagerKind.KERNELSU else manager
+                var resolvedPkg = resolveActiveManagerPkg(initialManager)
                 val nativeDir = applicationInfo.nativeLibraryDir
+                if (exploit == ExploitKind.CVE61821) {
+                    val probeProc = PrivService.newProcess(
+                        arrayOf("$nativeDir/libk61821.so", "ksud"),
+                        buildRunnerEnv(nativeDir, resolvedPkg),
+                        nativeDir
+                    )
+                    val probeLines = java.util.Collections.synchronizedList(mutableListOf<String>())
+                    val errThread = Thread {
+                        runCatching {
+                            probeProc.getErrorStream().bufferedReader().forEachLine {
+                                probeLines.add(it)
+                                addLog(it)
+                            }
+                        }
+                    }.apply { isDaemon = true; start() }
+                    runCatching {
+                        probeProc.getInputStream().bufferedReader().forEachLine {
+                            probeLines.add(it)
+                            addLog(it)
+                        }
+                    }
+                    val probeRc = probeProc.waitFor()
+                    errThread.join(1000)
+                    if (probeRc != 0) {
+                        addLog("Manager not installed or ksud unavailable for ${resolvedPkg ?: initialManager.pkg}. Install the manager APK first; ksud is executed from its APK, no bundled copy.")
+                        return@launch
+                    }
+                    if (resolvedPkg.isNullOrBlank()) {
+                        resolvedPkg = probeLines
+                            .firstOrNull { it.startsWith("MANAGER_PKG=") }
+                            ?.substringAfter('=')
+                            ?.trim()
+                            ?.takeIf { ManagerResolver.isValidPackageName(it) }
+                    }
+                } else {
+                    val checkPkg = resolvedPkg ?: initialManager.pkg
+                    val ksudPreflight = PrivService.newProcess(
+                        arrayOf("sh", "-c",
+                            "[ -n \"$(pm path '$checkPkg' 2>/dev/null)\" ] || [ -x /data/adb/ksu/bin/ksud ] || [ -x /data/adb/ksud ]"),
+                        shizukuEnv(), "/"
+                    ).waitFor()
+                    if (ksudPreflight != 0) {
+                        addLog("Manager not installed: $checkPkg. Install the manager APK first; ksud is executed from its APK, no bundled copy.")
+                        return@launch
+                    }
+                }
                 addLog("Starting ${exploit.fullLabel}")
                 val cmd = when (exploit) {
                     ExploitKind.CVE61821 -> arrayOf("$nativeDir/libk61821.so", "run")
@@ -2670,7 +2776,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                val rc = runStreaming(cmd, nativeDir)
+                val rc = runStreaming(cmd, nativeDir, resolvedPkg)
                 if (handoffArmed) {
                     val (handoffRc, output) = restartHandoff("result $rc")
                     addLog("Root process result handed to restart observer ($handoffRc): $output")
@@ -2688,7 +2794,7 @@ class MainActivity : ComponentActivity() {
                 }
                 addLog(if (active) "KernelSU module loaded" else "KernelSU module not loaded")
                 if (active && !softReboot) {
-                    withContext(Dispatchers.Main) { launchManager() }
+                    withContext(Dispatchers.Main) { launchManager(resolvedPkg) }
                 }
                 if (handoffArmed && rc == 0 && active) {
                     addLog("Root is active; the independent restart observer owns the remaining sequence. Check Restart status for completion.")
@@ -2702,7 +2808,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun runStreaming(cmd: Array<String>, dir: String): Int {
+    private fun buildRunnerEnv(dir: String, resolvedPkg: String?): Array<String> {
         val susfsKo = if (exploit == ExploitKind.CVE61821) {
             "${applicationInfo.nativeLibraryDir}/libsusfs_guard_lkm.so"
         } else {
@@ -2711,7 +2817,7 @@ class MainActivity : ComponentActivity() {
         val susfsActive = susfsSupport && supportsSusfs()
         val universal = dynamicSwitching && supportsUniversal()
         val initialManager = if (manager == ManagerKind.DYNAMIC) ManagerKind.KERNELSU else manager
-        val env = shizukuEnv() + "PYB110_DIR=$dir" + "PYB110_MANAGER=${initialManager.manager}" +
+        val base = shizukuEnv() + "PYB110_DIR=$dir" + "PYB110_MANAGER=${initialManager.manager}" +
             "PYB110_LATE_LOAD=1" +
             "PYB110_UNLOAD_GUARD=${if (unloadGuard) "1" else "0"}" +
             "PYB110_GATE=${if (isGateKernel()) "1" else "0"}" +
@@ -2723,6 +2829,15 @@ class MainActivity : ComponentActivity() {
             "PYB110_FILES_DIR=${filesDir.absolutePath}" +
             "PYB110_SUSFS_KO=$susfsKo" +
             "PYB110_VFS_KO=${applicationInfo.nativeLibraryDir}/libhybridmount.so"
+        return if (!resolvedPkg.isNullOrBlank() && ManagerResolver.isValidPackageName(resolvedPkg)) {
+            base + "PYB110_MANAGER_PKG=$resolvedPkg"
+        } else {
+            base
+        }
+    }
+
+    private fun runStreaming(cmd: Array<String>, dir: String, resolvedPkg: String?): Int {
+        val env = buildRunnerEnv(dir, resolvedPkg)
         val p = PrivService.newProcess(cmd, env, dir)
         val out = p.getInputStream()
         val err = p.getErrorStream()

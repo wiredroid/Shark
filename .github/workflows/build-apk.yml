@@ -26,6 +26,43 @@ jobs:
           yes | "$sdkmanager_path" --licenses >/dev/null || true
           "$sdkmanager_path" "platforms;android-36" "build-tools;36.0.0"
 
+      - name: Test and rebuild libk61821.so via NDK and Rust
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          ndk_dir="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$ndk_dir" ] || [ ! -x "$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang" ]; then
+            sdkmanager_path="$(find "$sdk_root" -name sdkmanager -type f | head -1)"
+            test -x "$sdkmanager_path"
+            yes | "$sdkmanager_path" --licenses >/dev/null || true
+            "$sdkmanager_path" "ndk;28.2.13676358"
+            ndk_dir="$sdk_root/ndk/28.2.13676358"
+          fi
+          clang="$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang"
+          test -x "$clang"
+          echo "Using NDK: $ndk_dir"
+          rustup target add aarch64-linux-android
+          (
+            cd exploit/rust-k61821
+            cargo test --locked
+            CARGO_TARGET_DIR=target/k61821 \
+              ANDROID_NDK_HOME="$ndk_dir" \
+              CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang" \
+              cargo build --release --locked --target aarch64-linux-android
+          )
+          out="app/app/src/main/jniLibs/arm64-v8a/libk61821.so"
+          cp exploit/rust-k61821/target/k61821/aarch64-linux-android/release/k61821 "$out"
+          chmod 755 "$out"
+          file_out="$(file "$out")"
+          echo "$file_out"
+          printf '%s\n' "$file_out" | grep -q 'ARM aarch64'
+          ph_out="$(readelf -l "$out")"
+          echo "$ph_out"
+          printf '%s\n' "$ph_out" | grep -q '0x4000'
+          strings_out="$(strings "$out")"
+          printf '%s\n' "$strings_out" | grep -q '79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7'
+          printf '%s\n' "$strings_out" | grep -q 'boot-info'
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
