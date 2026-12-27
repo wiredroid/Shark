@@ -64,7 +64,9 @@ jobs:
           import sys
           data = open(sys.argv[1], 'rb').read()
           for needle in [
-              b'79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7',
+              b'MANAGER_PKG=',
+              b'KMI_SOURCE=',
+              b'manager-spoofed-apk',
               b'boot-info',
           ]:
               if needle not in data:
