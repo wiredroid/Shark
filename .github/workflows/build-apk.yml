@@ -55,13 +55,21 @@ jobs:
           chmod 755 "$out"
           file_out="$(file "$out")"
           echo "$file_out"
-          printf '%s\n' "$file_out" | grep -q 'ARM aarch64'
+          case "$file_out" in *'ARM aarch64'*) ;; *) exit 1;; esac
           ph_out="$(readelf -l "$out")"
           echo "$ph_out"
-          printf '%s\n' "$ph_out" | grep -q '0x4000'
-          strings_out="$(strings "$out")"
-          printf '%s\n' "$strings_out" | grep -q '79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7'
-          printf '%s\n' "$strings_out" | grep -q 'boot-info'
+          case "$ph_out" in *'0x4000'*) ;; *) exit 1;; esac
+          python3 - "$out" <<'PY'
+          import sys
+          data = open(sys.argv[1], 'rb').read()
+          for needle in [
+              b'79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7',
+              b'boot-info',
+          ]:
+              if needle not in data:
+                  raise SystemExit(f'Missing bytes in {sys.argv[1]}: {needle!r}')
+          print('Verified required markers in', sys.argv[1], f'({len(data)} bytes)')
+          PY
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
